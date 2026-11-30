@@ -17,7 +17,7 @@ from playback_check import find_ffmpeg, verify_playback
 from duplicates import scan_duplicates
 from h264_export import make_h264_copy
 
-VERSION = '1.2.3'
+VERSION = '1.2.4'
 
 
 def save_reports(records, roots, issues):
@@ -472,8 +472,10 @@ def gui(args):
                 lines.extend(['', f'Video: {info.get("video_codec", "")} · {info.get("width", "")}×{info.get("height", "")}',
                               f'Thời lượng: {info.get("duration_seconds", "")} giây'])
             if record.get('proof'):
-                lines.append('Xác minh: ' + ('thông số khớp mã băm trong file' if record['proof'] == 'parameter_hash'
-                                             else 'mọi khối dữ liệu đúng mã kiểm tra (CRC)')
+                proofs = {'parameter_hash': 'thông số khớp mã băm trong file',
+                          'elimination': 'file bị khóa toàn bộ - đã thử mã băm với mọi khả năng khác và loại hết',
+                          'structure': 'mọi khối dữ liệu đúng mã kiểm tra (CRC)'}
+                lines.append('Xác minh: ' + proofs.get(record['proof'], str(record['proof']))
                              + (' · đã giải mã thử toàn bộ' if record.get('verification') else ''))
             lines.extend(['', f'Bản sửa: {record.get("destination", job.destination)}'])
             h264 = record.get('h264')

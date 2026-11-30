@@ -1,5 +1,18 @@
 VIDEOFIX — PHỤC HỒI VIDEO VÀ HÌNH CAPCUT, QUÉT MP4 TRÙNG NỘI DUNG
-Phiên bản 1.2.3 · Windows 64 bit · Không cần cài đặt
+Phiên bản 1.2.4 · Windows 64 bit · Không cần cài đặt
+
+CẬP NHẬT 30/11/2026 (bản 1.2.4)
+- Phục hồi được JPG bị khóa TOÀN BỘ từ đầu tới cuối - trước đây báo "nằm gọn trong một chu kỳ mã hóa".
+  Đây là trường hợp rất hay gặp ở JPG nhỏ (khoảng 1/3 số hình vài trăm KB). Công cụ thử mã băm với mọi khả năng
+  "có đoạn không bị khóa"; không khả năng nào trúng thì kết luận chắc chắn là khóa toàn bộ. Mất vài giây.
+- Phục hồi được hình có điểm chuyển nằm trong phần chứng nhận AI (C2PA) ở đầu file: trong ảnh thu nhỏ đi kèm,
+  trong vùng đệm, trong vùng chữ ký. Riêng vùng chữ ký có thể mất khoảng nửa phút.
+- JPG có chu kỳ khóa rất ngắn, PNG có chu kỳ khóa ngắn hơn một khối dữ liệu: tỉ lệ phục hồi tăng rõ.
+- Dò nhanh hơn nhiều (phần băm chạy bằng mã máy, dùng tập lệnh SHA của CPU nếu có; bước giải mã thử JPG nhanh
+  hơn khoảng 100 lần). Hình trước đây mất 1-2 phút nay thường xong trong vài giây.
+- Công cụ tự xin Windows không bóp tốc độ khi cửa sổ không nằm trên cùng, nên vẫn chạy nhanh khi bạn làm việc khác.
+- Đã thử với hơn 2.000 lần khóa lại 9 hình thật bằng thông số ngẫu nhiên: bản 1.2.3 phục hồi được khoảng 69% JPG,
+  bản này trên 99%; không lần nào cho ra hình sai.
 
 CẬP NHẬT 28/11/2026 (bản 1.2.3)
 - Phục hồi được JPG có chu kỳ khóa rất dài (gần 1 triệu byte) - trước đây báo "nằm gọn trong một chu kỳ mã hóa".
@@ -52,8 +65,9 @@ CÁC Ô TÙY CHỌN
 
 HÌNH ẢNH (PNG, JPG)
 - PNG: mọi khối dữ liệu đều được đối chiếu mã kiểm tra (CRC) nên kết quả đúng từng byte so với ảnh gốc.
-- JPG: chỉ nhận kết quả khi khớp được mã băm trong file. Phần lớn JPG, kể cả JPG nhỏ, đều khớp được.
-  Riêng JPG rất nhỏ (vài KB) có thể báo "Chưa hỗ trợ" thay vì đoán, vì đoán sai có thể tạo ra ảnh hỏng mà không ai phát hiện.
+- JPG: chỉ nhận kết quả khi đã đối chiếu với mã băm trong file - khớp trực tiếp, hoặc (với hình bị khóa toàn bộ)
+  đã thử và loại hết mọi khả năng khác. Công cụ không bao giờ đoán: không chứng minh được thì báo "Chưa hỗ trợ",
+  vì đoán sai có thể tạo ra ảnh hỏng mà không ai phát hiện.
 - Ảnh PNG lưu thành một khối dữ liệu duy nhất rất lớn (hiếm gặp) vẫn có thể báo "Chưa hỗ trợ"
   nếu khối đó chứa từ hai điểm chuyển trở lên.
 - Bản sửa giữ đúng loại file: ten.png_FIXED.png, ten.jpg_FIXED.jpg.

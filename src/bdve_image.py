@@ -11,16 +11,30 @@ tables; pictures need their own evidence of which bytes are scrambled:
   (an IDAT repeats the previous one) and the closing IEND are then known
   plaintext, and each of their bytes proves its own state.
 * JPEG - inside entropy-coded data 0xFF is always followed by 0x00 or RSTn,
-  so any other follower proves which state that byte is in.
+  so any other follower proves which state that byte is in. The segment
+  headers before the picture data are read in whichever state fits, which
+  shows where that data begins; pictures embedded in the metadata
+  (thumbnails) and its zero padding give hints for the stretches in between.
 
-Evidence only narrows the search. A file whose only boundary leaves the
-scrambled state (the period is longer than the file) gives no step; steps up
-to MAX_STEP are then tried against the hash. A profile is accepted when it reproduces
-the trailer hash ("parameter_hash"). A PNG that fits inside one period, where
-the hash cannot be reached, is accepted when every chunk CRC maps the whole
-file ("structure"). JPEG has no checksum, and a garbled stretch inside
-metadata or between two 0xFF bytes passes any syntax check - and usually a
-decoder too - so a JPEG is never accepted without the hash.
+Evidence only narrows the search; the trailer hash decides. Three shapes of
+file follow from where the period boundaries fall:
+
+* a period shorter than the file - the states change back and forth, which
+  bounds the step, and the few profiles left are hashed ("parameter_hash");
+* one change from scrambled to plain - the period is longer than the file
+  and nothing shows the step, so steps up to MAX_STEP are hashed for the
+  lengths the boundary allows ("parameter_hash");
+* no plain byte at all - the true profile cannot be found (its step and
+  length both lie past the end of the file) and need not be: every profile
+  that has a boundary inside the file and fits the proven states is hashed,
+  and when none matches the file is scrambled from end to end
+  ("elimination" for JPEG). A PNG in that shape is accepted when every chunk
+  CRC maps the whole file ("structure").
+
+A JPEG has no checksum, and a garbled stretch inside metadata or between two
+0xFF bytes passes any syntax check - and usually a decoder too - so a JPEG
+is never accepted on its looks alone: always by the hash, directly or by
+elimination.
 
 This module never writes files and does not import the engine.
 """
@@ -31,6 +45,7 @@ import concurrent.futures as futures
 import hashlib
 import os
 import re
+import sys
 import zlib
 
 import bdve_reference as reference
@@ -43,19 +58,29 @@ MAX_SPLIT_CHUNK = 1 << 18     # largest PNG chunk whose boundary search uses the
 MAX_SCAN_CHUNK = 1 << 23      # larger ones (C2PA metadata, single-IDAT pictures) are walked instead
 MAX_PAIR_CHUNK = 1 << 17      # largest chunk searched for a scrambled stretch lying wholly inside it
 EXACT_SPLITS = 16             # exact boundaries wanted before skipping the search
-MIN_RUN = 24                  # consecutive agreeing JPEG clues that count as proof
+MIN_RUN = 24                  # consecutive agreeing JPEG clues outside the picture data that count as a hint
 JPEG_TRIMS = (0, 3)           # clues dropped from each end of a run: exact first, then cautious
+MIN_FLAT = 16                 # equal bytes in a row read as padding
 MAX_MULTIPLE = 4096
 MAX_HASHES = 8_000_000
 MAX_STEP = 1 << 24            # longest period tried when the file shows no step
-LIKELY_STEP = 1 << 20         # every period seen so far is shorter (longest: 978,424); searched first
-MAX_SINGLE_WIDTH = 2048       # widest boundary interval worth that search
+LIKELY_STEP = 1 << 20         # every period seen so far is shorter (longest: 1,022,554); searched first
+MAX_SINGLE_WIDTH = 1 << 16    # widest boundary interval ever searched (one JPEG segment)
 SINGLE_HASHES_PER_WORKER = 60_000_000   # roughly 100 s of hashing on each worker process
+EXHAUST_HASHES_PER_WORKER = 60_000_000  # the same allowance for the search of periods shorter than the file
+NATIVE_NAME = "bdve_hash.dll"           # optional C library doing the same hashing much faster
+NATIVE_GAIN = (3, 12)                   # how much more it hashes in that time: portable code, SHA extensions
+NATIVE_TASK_HASHES = 20_000_000         # work handed to one of its threads at a time (under a second)
+EXHAUST_SAMPLES = 1024        # steps sampled to estimate that search before starting it
 PARALLEL_HASHES = 4_000_000   # smaller searches stay in this process
 TASK_HASHES = 1_500_000       # work handed to a worker process at a time
-JPEG_PATHS = 8                # finished decoding walks kept for later candidates to merge into
+JPEG_STATES = 600_000         # decoding states remembered for later candidate walks to merge into
+JPEG_EMBEDDED = 8             # embedded pictures (thumbnails) tried when a boundary lies in the metadata
 IEND_CHUNK = b"\0\0\0\0IEND\xaeB`\x82"
 _SOF_MARKERS = frozenset(range(0xC0, 0xD0)) - {0xC4, 0xC8, 0xCC}
+_SEGMENT_MARKERS = frozenset(range(0xC0, 0xFF)) - frozenset(range(0xD0, 0xDA))   # all but RSTn, SOI, EOI
+_STUFFING = frozenset({0x00, *range(0xD0, 0xD8)})      # what may follow 0xFF inside entropy-coded data
+_NEXT_MARKER = re.compile(b"\xff[^\\x00\xd0-\xd7]", re.DOTALL)
 
 
 class ImageError(ValueError):
@@ -283,10 +308,14 @@ def _png_header(view, data, key, position, end, template, state):
 
 
 def _png_scan(data, end, key, checkpoint):
-    """Walk the chunk chain, collecting proven ``(offset, encrypted)`` states.
+    """Walk the chunk chain, collecting ``(offset, encrypted)`` states.
 
-    The second result is True when every chunk up to a final IEND validated,
-    so the whole scramble map of the file is known.
+    Returns ``(proven, doubtful, whole)``. ``doubtful`` holds what a chunk
+    with two boundaries inside it gives: among the millions of ways to place
+    two boundaries in a chunk one can fit its CRC by chance (about one chunk
+    in a hundred when the period is shorter than the chunks), so these are
+    hints to try, not proof. ``whole`` is True when every chunk up to a final
+    IEND validated, so the whole scramble map of the file is known.
     """
     table = bytes(value ^ key for value in range(256))
 
@@ -295,7 +324,7 @@ def _png_scan(data, end, key, checkpoint):
         return block.translate(table) if encrypted else block
 
     flips = _TailFlips(key)
-    observations = [(0, True), (7, True)]
+    observations, doubtful = [(0, True), (7, True)], []
     position, state, splits = 8, True, 0
     complete, ended, template = True, False, None
     while position < end and not ended:
@@ -328,58 +357,205 @@ def _png_scan(data, end, key, checkpoint):
         stop, kind, edges = found
         template = (stop - position - 12).to_bytes(4, "big") + kind
         observations.append((position, began))
-        state = began
+        state, target = began, doubtful if len(edges) > 1 else observations
         for low, high in edges:
-            observations += [(low, state), (high, not state)]
+            target += [(low, state), (high, not state)]
             state = not state
-        observations.append((stop - 1, state))
+        target.append((stop - 1, state))
         # An IEND before the end belongs to a picture embedded in metadata.
         position, ended = stop, kind == b"IEND" and stop == end
     if not complete and end >= 8 + len(IEND_CHUNK):
         observations += _known_states(data, end - len(IEND_CHUNK), IEND_CHUNK, key) or []
-    return observations, complete and ended
+    return observations, doubtful, complete and ended
 
 
-def _jpeg_runs(data, end, key, checkpoint):
-    """Find stretches of entropy-coded data whose byte stuffing proves one state.
+def _clue_pattern(key):
+    """Regex for the bytes of entropy-coded data that prove their own state.
 
-    A 0xFF that is not followed by 0x00/RSTn cannot be a plain data byte, and
-    the same holds for the scrambled image of that pair. Metadata gives
-    contradictory clues, so only long unbroken runs of agreeing clues count.
-    Returns ``[(encrypted, [offsets])]`` and the state of the final EOI marker
-    (None when the file does not end with one).
+    There 0xFF is always followed by 0x00 or RSTn. A raw 0xFF with any other
+    follower therefore cannot be a plain byte: it is scrambled (group 1).
+    Likewise the scrambled image of 0xFF with such a follower must be plain.
+    Followers that fit either reading are left out, so a clue holds whatever
+    state the follower itself is in.
     """
-    stuffing = {0x00, *range(0xD0, 0xD8)}
-    neutral = stuffing | {byte ^ key for byte in stuffing} | {0xFF, 0xFF ^ key}
+    neutral = _STUFFING | {byte ^ key for byte in _STUFFING} | {0xFF, 0xFF ^ key}
     follower = b"(?=[^" + b"".join(re.escape(bytes([byte])) for byte in sorted(neutral)) + b"])"
-    pattern = re.compile(b"(\xff)" + follower + b"|" + re.escape(bytes([0xFF ^ key])) + follower, re.DOTALL)
+    return re.compile(b"(\xff)" + follower + b"|" + re.escape(bytes([0xFF ^ key])) + follower, re.DOTALL)
+
+
+def _jpeg_clues(data, start, stop, key):
+    """``(offset, encrypted)`` for every clue in ``data[start:stop]``: proof wherever that is picture data."""
+    return [(match.start(), match.group(1) is not None)
+            for match in _clue_pattern(key).finditer(data, start, stop)]
+
+
+def _jpeg_runs(data, start, stop, key, checkpoint):
+    """Find stretches of ``data[start:stop]`` whose byte stuffing points to one state.
+
+    Outside the picture data clues contradict each other, except inside a
+    picture embedded there (a thumbnail), so only long unbroken runs of
+    agreeing clues count. Returns ``[(encrypted, [offsets])]``.
+    """
     runs = []
-    for index, match in enumerate(pattern.finditer(data, 0, end - 2)):   # the EOI is read separately
+    for index, (offset, encrypted) in enumerate(_jpeg_clues(data, start, stop, key)):
         if index % 4096 == 0:
             checkpoint()
-        encrypted = match.group(1) is not None
         if runs and runs[-1][0] == encrypted:
-            runs[-1][1].append(match.start())
+            runs[-1][1].append(offset)
         else:
-            runs.append((encrypted, [match.start()]))
-    tail = bytes(data[end - 2:end])
-    closing = True if tail == bytes([0xFF ^ key, 0xD9 ^ key]) else False if tail == b"\xff\xd9" else None
-    return [run for run in runs if len(run[1]) >= MIN_RUN], closing
+            runs.append((encrypted, [offset]))
+    return [run for run in runs if len(run[1]) >= MIN_RUN]
 
 
-def _jpeg_observations(runs, closing, end, trim):
-    """Turn clean runs into ``(offset, encrypted)`` facts.
+def _run_observations(runs, trim):
+    """Turn clean runs into ``(offset, encrypted)`` hints.
 
     A marker between two scans looks like one clue for the wrong state. It is
     harmless inside a run but can stretch a run's end past a real boundary,
     so ``trim`` drops that many clues from both ends of every run.
     """
-    observations = [(0, True), (2, True)]
-    for encrypted, offsets in runs:
-        observations += [(offsets[trim], encrypted), (offsets[-1 - trim], encrypted)]
-    if closing is not None:
-        observations.append((end - 2, closing))
+    return [(offset, encrypted) for encrypted, offsets in runs
+            for offset in offsets[trim:len(offsets) - trim]]
+
+
+def _flat_runs(data, start, stop, key):
+    """Hints from padding: a long run of zero bytes is plain, a long run of the key byte is scrambled zeros.
+
+    Likely, not certain - a picture may hold a run of its own key byte.
+    """
+    pattern = re.compile(b"(\\x00{%d,})|(?:%s){%d,}" % (MIN_FLAT, re.escape(bytes([key])), MIN_FLAT))
+    observations = []
+    for match in pattern.finditer(data, start, stop):
+        encrypted = match.group(1) is None
+        observations += [(match.start(), encrypted), (match.end() - 1, encrypted)]
     return observations
+
+
+def _jpeg_chain(data, end, key):
+    """Follow the segment headers from the SOI to the first scan, whatever state each is in.
+
+    A header (0xFF, marker, 2-byte length) is read in the state its first
+    byte shows - with the state changing inside it when only that fits - and
+    is trusted when another header begins where it ends. Returns
+    ``(scan start, single, observations, segments)`` or None when the chain
+    breaks. ``single`` is True for a baseline picture whose first scan holds
+    every colour component: that scan then runs to the closing EOI, so each
+    stuffing clue after ``scan start`` is proof. ``segments`` lists
+    ``(offset, marker, length)`` of every header.
+    """
+    def begins_segment(position):
+        if position + 4 > end:
+            return False
+        first, second = data[position], data[position + 1]
+        return first in (0xFF, 0xFF ^ key) and any(
+            byte in _SEGMENT_MARKERS or byte == 0xFF for byte in (second, second ^ key))
+
+    position, observations, segments, frame = 2, [], [], None
+    for _ in range(4096):
+        if position + 4 > end or data[position] not in (0xFF, 0xFF ^ key):
+            return None
+        first = data[position] != 0xFF
+        for flip in (4, 3, 2, 1):               # the state changes at this byte of the header, or not at all
+            states = [first] * flip + [not first] * (4 - flip)
+            head = bytes(data[position + index] ^ (key if states[index] else 0) for index in range(4))
+            marker, length = head[1], int.from_bytes(head[2:], "big")
+            if marker == 0xFF and flip == 4:    # a fill byte before the marker
+                break
+            if marker not in _SEGMENT_MARKERS or length < 2 or position + 4 + length > end:
+                continue
+            stop = position + 2 + length
+            if marker == 0xDA:
+                counts = (data[position + 4], data[position + 4] ^ key) if length >= 6 else ()
+                if any(1 <= count <= 4 and length == 6 + 2 * count for count in counts):
+                    break
+            elif begins_segment(stop):
+                break
+        else:
+            return None
+        if marker == 0xFF:
+            observations.append((position, first))
+            position += 1
+            continue
+        observations += [(position + index, states[index]) for index in range(4)]
+        segments.append((position, marker, length))
+        mask = key if states[3] else 0
+        if marker in _SOF_MARKERS:
+            frame = data[position + 9] ^ mask if marker in (0xC0, 0xC1) and length >= 8 else None
+        elif marker == 0xDA:
+            count = data[position + 4] ^ mask
+            return stop, frame is not None and count == frame and count in (1, 3, 4), observations, segments
+        position = stop
+    return None
+
+
+def _jpeg_structure(plain, size):
+    """Map a plain JPEG: ``(offsets of every marker and length byte, entropy-coded ranges, end of picture)``.
+
+    Raises ImageError unless segments and scans follow one another without a
+    gap from the SOI to an EOI.
+    """
+    if bytes(plain[:2]) != JPEG_SIGNATURE[:2]:
+        raise ImageError("Không phải ảnh JPEG.")
+    chain, scans, position = [0, 1], [], 2
+    while True:
+        if position + 2 > size or plain[position] != 0xFF:
+            raise ImageError("Cấu trúc ảnh JPEG không hợp lệ hoặc bị cắt cụt.")
+        marker = plain[position + 1]
+        if marker == 0xFF:          # fill byte before a marker
+            chain.append(position)
+            position += 1
+            continue
+        if marker == 0xD9:
+            if not scans:
+                raise ImageError("Ảnh JPEG không có dữ liệu hình.")
+            return chain + [position, position + 1], scans, position + 2
+        if marker not in _SEGMENT_MARKERS:
+            raise ImageError("Cấu trúc ảnh JPEG không hợp lệ.")
+        length = int.from_bytes(plain[position + 2:position + 4], "big")
+        if length < 2 or position + 2 + length > size:
+            raise ImageError("Ảnh JPEG bị cắt cụt.")
+        chain += range(position, position + 4)
+        position += 2 + length
+        if marker == 0xDA:
+            found = _NEXT_MARKER.search(plain, position, size)
+            if found is None:
+                raise ImageError("Ảnh JPEG thiếu phần kết thúc.")
+            scans.append((position, found.start()))
+            position = found.start()
+
+
+def _jpeg_evidence(data, end, key, checkpoint):
+    """Collect what a wrapped JPEG shows about its states.
+
+    Returns ``(attempts, proven)``: observation lists from the most to the
+    least trusting, the last being ``proven`` - only what cannot be otherwise
+    (segment headers, the closing EOI, clues inside the picture data).
+    """
+    closing = []
+    for offset, byte in ((end - 2, 0xFF), (end - 1, 0xD9)):
+        if data[offset] == byte ^ key:
+            closing.append((offset, True))
+        elif data[offset] == byte:
+            closing.append((offset, False))
+    chain = _jpeg_chain(data, end, key)
+    if chain is None or len(closing) != 2:
+        # Nothing says where the picture data lies: only long runs of agreeing clues are believed.
+        proven = [(0, True), (2, True)] + (closing if len(closing) == 2 else [])
+        runs = _jpeg_runs(data, 0, end - 2, key, checkpoint)
+        return [proven + _run_observations(runs, trim) for trim in JPEG_TRIMS] + [proven], proven
+    scan, single, proven, _ = chain
+    proven = [(0, True), (1, True)] + proven + closing
+    runs = _jpeg_runs(data, 2, scan, key, checkpoint)
+    if single:
+        proven += _jpeg_clues(data, scan, end - 2, key)
+    else:
+        runs += _jpeg_runs(data, scan, end - 2, key, checkpoint)
+    hints = _flat_runs(data, 2, scan, key)
+    attempts = []
+    for observations in [proven + hints + _run_observations(runs, trim) for trim in JPEG_TRIMS] + [proven]:
+        if not any(set(observations) == set(earlier) for earlier in attempts):
+            attempts.append(observations)
+    return attempts, proven
 
 
 def _solve(observations, key, target, checkpoint):
@@ -398,15 +574,17 @@ def _solve(observations, key, target, checkpoint):
     for index in range(1, len(ordered)):
         if ordered[index][1] != ordered[index - 1][1]:
             changes += ordered[index - 1:index + 1]
-    probes = list(dict.fromkeys(changes + ordered))
-    suffix, hashes = bytes([key]), 0
+    scrambled = [offset for offset, encrypted in ordered if encrypted]
+    plain = [offset for offset, encrypted in ordered if not encrypted]
+    quick = list(dict.fromkeys(changes))[:64]       # the observations next to a change rule out most steps
+    suffix, hashes, end = bytes([key]), 0, ordered[-1][0] + 1
     for multiple in range(1, MAX_MULTIPLE + 1):
         checkpoint()
         if high_edge // multiple < 2:
             break
         for step in range(low_edge // multiple + 1, high_edge // multiple + 1):
             low, high = 1, step
-            for offset, encrypted in probes:
+            for offset, encrypted in quick:
                 remainder = offset % step
                 if encrypted:
                     low = max(low, remainder + 1)
@@ -414,6 +592,9 @@ def _solve(observations, key, target, checkpoint):
                     high = min(high, remainder)
                 if low > high:
                     break
+            if low > high:
+                continue
+            low, high = _feasible(step, end, scrambled, plain)
             if low > high:
                 continue
             prefix = step.to_bytes(4, "big")
@@ -499,7 +680,7 @@ def _jpeg_layout(head):
         position += 2 + length
 
 
-def _jpeg_walk(buf, layout, state, limit, marks=None, shared=None, trail=None, paths=None):
+def _jpeg_walk(buf, layout, state, limit, marks=None, shared=None, seen=None, ends=None):
     """Huffman-decode the first scan of ``buf`` from ``state`` without computing pixels.
 
     ``state`` is ``(offset, bits, bit count, padding bits, MCU index)``. Returns
@@ -507,13 +688,14 @@ def _jpeg_walk(buf, layout, state, limit, marks=None, shared=None, trail=None, p
     "limit" on reaching ``limit``, "end" when the last MCU ends exactly where
     the data does. ``marks`` collects the state at the start of every MCU.
 
-    With ``paths`` (a candidate walk) decoding goes on past the last MCU until
+    With ``seen`` (a candidate walk) decoding goes on past the last MCU until
     the data runs out; ``blocks`` is then the block count reached there (None
     after an impossible code). From offset ``shared`` on every candidate
     decodes the same bytes, so two walks at the same bit before the same kind
-    of block go on identically: ``trail`` records ``bit -> block number``
-    there, and meeting an earlier ``(trail, blocks)`` path settles the walk
-    (``met`` True) by the block count this one would end with.
+    of block go on identically: ``seen`` maps such a state to the walk that
+    first came there and its block number then, ``ends`` lists the ``blocks``
+    of every finished walk, and reaching a state of an earlier walk settles
+    this one (``met`` True) by the block count it would end with.
     """
     _, blocks, mcus, restart = layout
     per_mcu = len(blocks)
@@ -521,6 +703,8 @@ def _jpeg_walk(buf, layout, state, limit, marks=None, shared=None, trail=None, p
     i, acc, nbits, pad, mcu = state
     number = mcu * per_mcu
     size = len(buf)
+    cycle = per_mcu * restart if restart else per_mcu     # blocks after which the decoder is in the same position
+    ident = len(ends) if seen is not None else 0
 
     def fill():
         nonlocal i, acc, nbits, pad
@@ -539,7 +723,7 @@ def _jpeg_walk(buf, layout, state, limit, marks=None, shared=None, trail=None, p
             else:
                 acc, nbits, pad = (acc << 8) & 0xFFFFFFFFFF, nbits + 8, pad + 8
 
-    while paths is not None or number < total:
+    while seen is not None or number < total:
         index = number % per_mcu
         if index == 0:
             mcu = number // per_mcu
@@ -554,7 +738,7 @@ def _jpeg_walk(buf, layout, state, limit, marks=None, shared=None, trail=None, p
                 return "limit", i, False, None
         if nbits < 27:
             fill()
-        if paths is not None:
+        if seen is not None:
             real = nbits - pad
             if pad and real < 8 and (acc >> pad) & ((1 << real) - 1) == (1 << real) - 1:
                 # only the 1-bits padding the last byte are left: the data ends on this block boundary
@@ -566,13 +750,15 @@ def _jpeg_walk(buf, layout, state, limit, marks=None, shared=None, trail=None, p
                     if buf[where] == 0 and buf[where - 1] == 0xFF:
                         where -= 1
                 if where >= shared:
-                    bit = (where, nbits % 8)
-                    trail[bit] = number
-                    for path, ended in paths:
-                        other = path.get(bit)
-                        if other is not None and (other - number) % per_mcu == 0:
-                            final = None if ended is None else ended + number - other
-                            return ("end" if final == total else "error"), i, True, final
+                    place = ((where << 3 | nbits % 8) * cycle) + number % cycle
+                    other = seen.get(place)
+                    if other is None:
+                        if len(seen) < JPEG_STATES:
+                            seen[place] = (ident, number)
+                    elif other[0] != ident:
+                        ended = ends[other[0]]
+                        final = None if ended is None else ended + number - other[1]
+                        return ("end" if final == total else "error"), i, True, final
         (dc_lengths, dc_values), (ac_lengths, ac_values) = blocks[index]
         peek = (acc >> (nbits - 16)) & 0xFFFF
         size_ = dc_lengths[peek]
@@ -621,23 +807,101 @@ def _jpeg_boundaries(data, end, key, low_edge, high_edge, checkpoint):
     keeps each try short. Returns the passing offsets in
     ``(low_edge, high_edge]``, or None when the picture cannot be judged.
     """
-    scrambled = bytes(data[:end]).translate(bytes(value ^ key for value in range(256)))
+    raw = bytes(data[:end])
+    scrambled = raw.translate(bytes(value ^ key for value in range(256)))
+    # The picture itself, then pictures embedded in its metadata (thumbnails), nearest first.
+    starts, cursor = [0], high_edge
+    while len(starts) <= JPEG_EMBEDDED:
+        cursor = scrambled.rfind(JPEG_SIGNATURE, 2, cursor)
+        if cursor < 0:
+            break
+        starts.append(cursor)
+    for start in starts:
+        checkpoint()
+        found = _jpeg_narrow(scrambled[start:] if start else scrambled, raw[start:] if start else raw,
+                             low_edge - start, high_edge - start, checkpoint)
+        if found:
+            return [start + boundary for boundary in found]
+    return _jumbf_boundaries(data, end, key, raw, scrambled, low_edge, high_edge, checkpoint)
+
+
+def _jumbf_boundaries(data, end, key, raw, scrambled, low_edge, high_edge, checkpoint):
+    """:func:`_jpeg_boundaries` for a picture inside a JUMBF box that is split over APP11 segments.
+
+    C2PA metadata of AI pictures is such a box, and its claim thumbnail can be
+    longer than one 64 KB segment. Every segment repeats a 20-byte header, so
+    the payloads are joined first; a boundary found in the joined bytes is
+    mapped back to the file (to every offset of a header when it falls
+    between two payloads).
+    """
+    chain = _jpeg_chain(data, end, key)
+    if chain is None:
+        return None
+    pieces, total = [], 0           # (offset in the joined bytes, offset in the file, size)
+    for position, marker, length in chain[3]:
+        if marker == 0xEB and length > 18 and b"JP" in (raw[position + 4:position + 6],
+                                                        scrambled[position + 4:position + 6]):
+            skip = 20 if pieces else 12
+            pieces.append((total, position + skip, position + 2 + length - (position + skip)))
+            total += pieces[-1][2]
+    if len(pieces) < 2:
+        return None
+
+    def joined(offset):             # how many joined bytes lie before this file offset
+        for index, start, size in pieces:
+            if offset < start + size:
+                return index + max(0, offset - start)
+        return total
+
+    low, high = joined(low_edge + 1) - 1, joined(high_edge)
+    if low >= high:
+        return None
+    readings = [b"".join(block[start:start + size] for _, start, size in pieces) for block in (scrambled, raw)]
+    starts, cursor = [], high
+    while len(starts) < JPEG_EMBEDDED:
+        cursor = readings[0].rfind(JPEG_SIGNATURE, 0, cursor)
+        if cursor < 0:
+            break
+        starts.append(cursor)
+    for begin in starts:
+        checkpoint()
+        found = _jpeg_narrow(readings[0][begin:], readings[1][begin:], low - begin, high - begin, checkpoint)
+        if not found:
+            continue
+        offsets = set()
+        for boundary in found:
+            boundary += begin
+            for number, (index, start, size) in enumerate(pieces):
+                if index < boundary < index + size:
+                    offsets.add(start + boundary - index)
+                elif boundary == index and number:      # between two payloads: anywhere in the header
+                    before = pieces[number - 1]
+                    offsets.update(range(before[1] + before[2], start + 1))
+        return sorted(offset for offset in offsets if low_edge < offset <= high_edge)
+    return None
+
+
+def _jpeg_narrow(scrambled, raw, low_edge, high_edge, checkpoint):
+    """:func:`_jpeg_boundaries` for one picture: both readings of the bytes from its SOI on."""
+    end = len(raw)
     layout = _jpeg_layout(scrambled)
-    if layout is None or layout[0] > low_edge:
+    if layout is None:
+        return None
+    # Its header reads as scrambled up to the scan, so the boundary lies in the picture data or later.
+    low_edge = max(low_edge, layout[0] - 1)
+    if low_edge >= high_edge:
         return None
     marks = []
     status, failed, _, _ = _jpeg_walk(scrambled, layout, (layout[0], 0, 0, 0, 0), end, marks)
     if status != "error" or failed <= low_edge:
         return None
-    offsets, raw, paths, found = [mark[0] for mark in marks], bytes(data[:end]), [], []
+    offsets, seen, ends, found = [mark[0] for mark in marks], {}, [], []
     for boundary in range(min(high_edge, failed), low_edge, -1):
         checkpoint()
         state = marks[bisect.bisect_right(offsets, boundary) - 1]
-        trail = {}
-        status, _, met, ended = _jpeg_walk(scrambled[:boundary] + raw[boundary:], layout, state, end + 1,
-                                           shared=high_edge, trail=trail, paths=paths)
-        if not met and len(paths) < JPEG_PATHS:
-            paths.append((trail, ended))
+        status, _, _, ended = _jpeg_walk(scrambled[:boundary] + raw[boundary:], layout, state, end + 1,
+                                         shared=high_edge, seen=seen, ends=ends)
+        ends.append(ended)
         if status == "end":
             found.append(boundary)
     return found
@@ -646,6 +910,7 @@ def _jpeg_boundaries(data, end, key, low_edge, high_edge, checkpoint):
 def _hash_steps(task):
     """Worker: the ``(step, length)`` in ``[first, last] x lengths`` whose parameter hash is ``target``, or None."""
     first, last, lengths, key, target = task
+    _full_speed()
     suffixes = [(length, length.to_bytes(4, "big") + bytes([key])) for length in lengths]
     sha256 = hashlib.sha256
     for step in range(first, last + 1):
@@ -662,6 +927,112 @@ def _workers():
     return max(1, min(61, (os.cpu_count() or 1) - 1))     # 61: the Windows process-pool limit
 
 
+_unthrottled = []
+
+
+def _full_speed():
+    """Ask Windows not to throttle this process while it hashes.
+
+    A process that keeps the CPU busy without being the window in front is
+    moved to the efficiency cores (about a third of the speed on a hybrid
+    CPU), which is exactly what a long search looks like. Failure is ignored.
+    """
+    if _unthrottled or os.name != "nt":
+        return
+    _unthrottled.append(True)
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        class Throttling(ctypes.Structure):
+            _fields_ = [("Version", wintypes.ULONG), ("ControlMask", wintypes.ULONG), ("StateMask", wintypes.ULONG)]
+
+        kernel = ctypes.WinDLL("kernel32")
+        kernel.GetCurrentProcess.restype = wintypes.HANDLE
+        kernel.SetProcessInformation.argtypes = [wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD]
+        state = Throttling(1, 1, 0)         # execution-speed throttling: controlled by us, switched off
+        kernel.SetProcessInformation(kernel.GetCurrentProcess(), 4, ctypes.byref(state), ctypes.sizeof(state))
+    except Exception:
+        pass
+
+
+_native_library = []        # [library or None] once loading was tried
+
+
+def _native():
+    """The optional hashing library, or None when it is absent, cannot load or fails its self-test.
+
+    It sits beside the program (in the bundle of a packaged build, in
+    ``native/`` of a source tree). Everything it does the Python code below
+    does too, only slower, so any problem with it simply means None.
+    Set VIDEOFIX_NO_NATIVE to keep it off.
+    """
+    if _native_library:
+        return _native_library[0]
+    library = None
+    try:
+        if not os.environ.get("VIDEOFIX_NO_NATIVE"):
+            import ctypes
+            here = os.path.dirname(os.path.abspath(__file__))
+            folders = [getattr(sys, "_MEIPASS", None), here, os.path.join(os.path.dirname(here), "native")]
+            found = next((os.path.join(folder, NATIVE_NAME) for folder in folders
+                          if folder and os.path.isfile(os.path.join(folder, NATIVE_NAME))), None)
+            if found:
+                library = ctypes.CDLL(found)
+                number, text = ctypes.c_uint32, ctypes.c_char_p
+                library.bdve_fast.restype = ctypes.c_int
+                library.bdve_digest.argtypes, library.bdve_digest.restype = [number, number, number, ctypes.c_int, text], None
+                library.bdve_search.argtypes = [number, number, ctypes.POINTER(number), number, number, text,
+                                                ctypes.POINTER(number), ctypes.POINTER(ctypes.c_int32)]
+                library.bdve_search.restype = ctypes.c_int
+                library.bdve_range.argtypes, library.bdve_range.restype = [number, number, number, number, text], number
+                out = ctypes.create_string_buffer(32)
+                for mode in (0, 1, 2) if library.bdve_fast() else (0, 1):
+                    for step, length, key in ((1, 1, 1), (1_022_554, 311_610, 0xA1), (0xFFFFFFFF, 0x80000001, 255),
+                                              (495_499, 179_516, 0), (7, 0xFFFFFFFE, 0x80)):
+                        library.bdve_digest(step, length, key, mode, out)
+                        if out.raw != reference.param_sha256(step, length, key):
+                            raise ValueError("native hash differs")
+    except Exception:       # a missing or broken helper must never stop a repair
+        library = None
+    _native_library.append(library)
+    return library
+
+
+def _allowance(hashes_per_worker):
+    """Hashes a search may spend: the same time whether the fast library is there or not."""
+    library = _native()
+    gain = 1 if library is None else NATIVE_GAIN[1 if library.bdve_fast() else 0]
+    return hashes_per_worker * _workers() * gain
+
+
+def _search_native(library, first, last, lengths, key, target, checkpoint, report):
+    """:func:`_search_steps` on threads of the hashing library (it runs without the interpreter lock)."""
+    import ctypes
+    table = (ctypes.c_uint32 * len(lengths))(*lengths)
+    stop = ctypes.c_int32(0)
+    per_task = max(1, NATIVE_TASK_HASHES // len(lengths))
+    tasks = [(start, min(start + per_task - 1, last)) for start in range(first, last + 1, per_task)]
+    results = []
+
+    def search(task):
+        found = (ctypes.c_uint32 * 2)()
+        if library.bdve_search(task[0], task[1], table, len(lengths), key, target, found, ctypes.byref(stop)) == 1:
+            return found[0], found[1]
+        return None
+
+    def each(found):
+        results.append(found)
+        report(len(results) * per_task)
+        return found is not None
+
+    try:
+        workers = min(_workers(), len(tasks))
+        return results[-1] if _pooled(search, tasks, workers, checkpoint, each, threads=True) else None
+    finally:
+        stop.value = 1          # calls still running return at once
+
+
 def _search_steps(first, last, lengths, key, target, checkpoint, report):
     """Try every step in ``[first, last]`` with every length, on all CPU cores when the work is large.
 
@@ -671,6 +1042,9 @@ def _search_steps(first, last, lengths, key, target, checkpoint, report):
     """
     if last < first:
         return None
+    library = _native()
+    if library is not None:
+        return _search_native(library, first, last, list(lengths), key, target, checkpoint, report)
     per_task = max(1, TASK_HASHES // len(lengths))
     tasks = [(start, min(start + per_task - 1, last), lengths, key, target)
              for start in range(first, last + 1, per_task)]
@@ -683,30 +1057,167 @@ def _search_steps(first, last, lengths, key, target, checkpoint, report):
                 return found
             report((done + 1) * per_task)
         return None
-    workers = min(workers, len(tasks))
-    pool, queued = futures.ProcessPoolExecutor(max_workers=workers), iter(tasks)
+    results = []
+
+    def each(found):
+        results.append(found)
+        report(len(results) * per_task)
+        return found is not None
+
+    return results[-1] if _pooled(_hash_steps, tasks, min(workers, len(tasks)), checkpoint, each) else None
+
+
+def _pooled(worker, tasks, workers, checkpoint, each, initializer=None, initargs=(), threads=False):
+    """Run ``worker`` over ``tasks`` in ``workers`` processes (or threads), passing every result to ``each``.
+
+    Stops early (returning True) once ``each`` returns True. Only a few tasks
+    are handed out at a time, so stopping or cancelling through
+    ``checkpoint`` leaves little work running.
+    """
+    _full_speed()
+    if threads:
+        pool = futures.ThreadPoolExecutor(max_workers=workers)
+    else:
+        pool = futures.ProcessPoolExecutor(max_workers=workers, initializer=initializer, initargs=initargs)
+    queued = iter(tasks)
     try:
-        pending, finished = set(), 0
+        pending = set()
         while True:
-            # Only a few tasks are handed out at a time, so stopping leaves little work running.
             for task in queued:
-                pending.add(pool.submit(_hash_steps, task))
+                pending.add(pool.submit(worker, task))
                 if len(pending) >= 2 * workers:
                     break
             if not pending:
-                break
+                return False
             checkpoint()
             ready, pending = futures.wait(pending, timeout=0.2, return_when=futures.FIRST_COMPLETED)
             for future in ready:
-                found = future.result()
-                if found:
-                    return found
-                finished += 1
-            if ready:
-                report(finished * per_task)
-        return None
+                if each(future.result()):
+                    return True
     finally:
         pool.shutdown(wait=False, cancel_futures=True)
+
+
+_evidence = None        # ``(end, scrambled offsets, plain offsets, key, target)`` of the search in progress
+
+
+def _set_evidence(*evidence):
+    global _evidence
+    _evidence = evidence
+
+
+def _feasible(step, end, scrambled, plain):
+    """Lengths ``(low, high)`` under which every proven offset has its state for this ``step``.
+
+    None fit when ``low > high``. With no plain offset proven ``high`` stops
+    at ``step - 1``: a profile that leaves nothing plain is no candidate.
+    """
+    low, high = 1, step if plain else step - 1
+    if step * (len(scrambled) + len(plain)) < end:      # more periods than proven offsets: take each offset
+        for offset in scrambled:
+            remainder = offset % step
+            if remainder >= low:
+                low = remainder + 1
+                if low > high:
+                    return low, high
+        for offset in plain:
+            remainder = offset % step
+            if remainder < high:
+                high = remainder
+                if low > high:
+                    break
+        return low, high
+    find, count, base = bisect.bisect_left, len(plain), 0
+    while base < end and low <= high:
+        limit = base + step
+        index = find(scrambled, limit) - 1          # the last scrambled offset of this period
+        if index >= 0 and scrambled[index] - base >= low:
+            low = scrambled[index] - base + 1
+        if count:
+            index = find(plain, base)               # and its first plain one
+            if index < count and plain[index] - base < high:
+                high = plain[index] - base
+        base = limit
+    return low, high
+
+
+def _exhaust_steps(task):
+    """Worker: hash every profile with a step in ``[first, last]`` that fits the evidence.
+
+    Returns ``(profile or None, hashes)``; stops once ``hashes`` passes ``allow``.
+    """
+    first, last, allow = task
+    end, scrambled, plain, key, target = _evidence
+    _full_speed()
+    suffix, sha256, hashes, library = bytes([key]), hashlib.sha256, 0, _native()
+    for step in range(first, last + 1):
+        low, high = _feasible(step, end, scrambled, plain)
+        if low > high:
+            continue
+        hashes += high - low + 1
+        if hashes > allow:
+            break
+        if library is not None:
+            length = library.bdve_range(step, low, high, key, target)
+            if length:
+                return (step, length), hashes
+            continue
+        base = sha256(step.to_bytes(4, "big"))
+        for length in range(low, high + 1):
+            digest = base.copy()
+            digest.update(length.to_bytes(4, "big") + suffix)
+            if digest.digest() == target:
+                return (step, length), hashes
+    return None, hashes
+
+
+def _exhaust(observations, end, key, target, checkpoint, report=None):
+    """Hash every profile whose period is shorter than the file and fits the proven states.
+
+    Returns ``(CryptorParams or None, complete)``. ``complete`` is True when
+    all of them were tried, so that None then means: no period boundary lies
+    inside the file. The search is not started (``complete`` False) when the
+    evidence is too thin to finish within the hash allowance.
+    """
+    scrambled = sorted({offset for offset, encrypted in observations if encrypted})
+    plain = sorted({offset for offset, encrypted in observations if not encrypted})
+    last = min(end - 1, MAX_STEP)
+    if last < 2:
+        return None, last == end - 1
+    workers = _workers()
+    allow = _allowance(EXHAUST_HASHES_PER_WORKER)
+    count = last - 1
+    stride = max(1, count // EXHAUST_SAMPLES)
+    sample = range(2 + (stride // 3), last + 1, stride)
+    widths = [max(0, high - low + 1) for low, high in (_feasible(step, end, scrambled, plain) for step in sample)]
+    estimate = sum(widths) * count // len(widths)
+    if estimate > allow:
+        return None, False
+    span = max(16, min(8192, count // (workers * 8)))
+    tasks = [(first, min(first + span - 1, last), allow) for first in range(2, last + 1, span)]
+    state = {"found": None, "hashes": 0, "done": 0}
+
+    def each(result):
+        state["found"], state["hashes"], state["done"] = result[0], state["hashes"] + result[1], state["done"] + 1
+        if report:
+            report(state["done"] / len(tasks))
+        return result[0] is not None or state["hashes"] > allow
+
+    evidence = (end, scrambled, plain, key, target)
+    if workers == 1 or estimate <= PARALLEL_HASHES:
+        _set_evidence(*evidence)
+        try:
+            for task in tasks:
+                checkpoint()
+                if each(_exhaust_steps(task)):
+                    break
+        finally:
+            _set_evidence()
+    else:
+        _pooled(_exhaust_steps, tasks, min(workers, len(tasks)), checkpoint, each, _set_evidence, evidence)
+    if state["found"]:
+        return reference.CryptorParams(state["found"][0], state["found"][1], key), False
+    return None, state["hashes"] <= allow and last == end - 1
 
 
 def _solve_single(observations, key, target, checkpoint, budget, lengths=None, report=None, searched=None):
@@ -726,7 +1237,9 @@ def _solve_single(observations, key, target, checkpoint, budget, lengths=None, r
         return None
     low_edge, high_edge = changes[0]
     if lengths is None:
-        if high_edge - low_edge > MAX_SINGLE_WIDTH:
+        # Every length the two observations allow: worth it only if the likely steps fit in the allowance.
+        width = high_edge - low_edge
+        if width > MAX_SINGLE_WIDTH or width * max(1, LIKELY_STEP - ordered[-1][0]) > budget[0]:
             return None
         lengths = range(low_edge + 1, high_edge + 1)
     lengths = sorted(length for length in lengths if low_edge < length <= high_edge)
@@ -734,7 +1247,8 @@ def _solve_single(observations, key, target, checkpoint, budget, lengths=None, r
         return None
     low_edge, high_edge = lengths[0] - 1, lengths[-1]
     wanted = set(lengths)
-    probes = list(dict.fromkeys([ordered[-1]] + ordered[::-1]))
+    scrambled = [offset for offset, encrypted in ordered if encrypted]
+    plain = [offset for offset, encrypted in ordered if not encrypted]
     farthest = ordered[-1][0]
     suffixes = [length.to_bytes(4, "big") + bytes([key]) for length in range(low_edge + 1, high_edge + 1)]
     total = budget[0]
@@ -742,15 +1256,10 @@ def _solve_single(observations, key, target, checkpoint, budget, lengths=None, r
         # Up to the last observation each step is pruned by the proven states.
         if step % 1024 == 0:
             checkpoint()
-        low, high = low_edge + 1, min(high_edge, step - 1)
-        for offset, encrypted in probes:
-            remainder = offset % step
-            if encrypted:
-                low = max(low, remainder + 1)
-            else:
-                high = min(high, remainder)
-            if low > high:
-                break
+        if (farthest % step) <= low_edge:       # the last plain offset would be scrambled
+            continue
+        low, high = _feasible(step, farthest + 1, scrambled, plain)
+        low, high = max(low, low_edge + 1), min(high, high_edge, step - 1)
         if low > high:
             continue
         candidates = range(low, high + 1) if len(wanted) == high_edge - low_edge else \
@@ -792,57 +1301,109 @@ def _solve_single(observations, key, target, checkpoint, budget, lengths=None, r
     return None
 
 
+def _changes(observations):
+    """``(low, high, state after)`` for every pair of neighbouring observations in different states."""
+    ordered = sorted(set(observations))
+    return [(a, b, second) for (a, first), (b, second) in zip(ordered, ordered[1:]) if first != second]
+
+
+def _jpeg_whole(data, end, key, target, log, checkpoint, report):
+    """Settle a JPEG in which no plain byte shows: scrambled from end to end, or plain only in hidden gaps.
+
+    The file is read as if wholly scrambled. When that reading is a complete
+    picture, each of its marker and length bytes and every stuffing clue
+    inside its scans is a proven offset, and every profile with a period
+    shorter than the file that agrees with them all is hashed. One matching
+    is the answer. None matching leaves only profiles whose first plain byte
+    lies past the end of the file, and those all restore it the same way.
+    Returns ``(CryptorParams, proof)`` or None when this cannot be settled.
+    """
+    plain = bytes(data[:end]).translate(bytes(value ^ key for value in range(256)))
+    try:
+        chain, scans, stop = _jpeg_structure(plain, end)
+    except ImageError:
+        return None
+    if stop != end:
+        return None
+    observations = [(offset, True) for offset in chain]
+    for start, finish in scans:
+        checkpoint()
+        observations += _jpeg_clues(data, start, finish, key)
+    log(f"Picture: no plain byte shows. Testing every profile with a boundary inside the file "
+        f"against the hash ({len(observations):,} proven offsets).")
+    params, complete = _exhaust(observations, end, key, target, checkpoint, report)
+    if params is not None:
+        return params, "parameter_hash"
+    if complete and all(encrypted for _, encrypted in observations):
+        log("Picture: no such profile matches, so the file is scrambled from end to end.")
+        return reference.CryptorParams(end, end, key), "elimination"
+    return None
+
+
 def discover(data, end, target, detected, log, checkpoint, progress=None):
     """Return ``(CryptorParams, proof)`` for a wrapped picture.
 
     ``end`` is the payload size without the trailer, ``target`` the trailer
     hash and ``detected`` the result of :func:`detect`. ``checkpoint`` is
     called often and may raise to cancel; ``progress`` gets a fraction while
-    a long period search runs (it can use every CPU core). Raises :class:`ImageError` when no
-    profile can be proven. ``proof`` is ``"parameter_hash"``, or - PNG only -
-    ``"structure"``: the caller must then run :func:`inspect` with
+    a long search runs (it can use every CPU core). Raises :class:`ImageError`
+    when no profile can be proven. ``proof`` is ``"parameter_hash"``, or for
+    a file scrambled from end to end ``"structure"`` (PNG) or
+    ``"elimination"`` (JPEG): the caller must then run :func:`inspect` with
     ``strict=True`` on the recovered file.
     """
     name, key = detected
+    report = progress or (lambda fraction: None)
     if name == "png":
-        observations, whole = _png_scan(data, end, key, checkpoint)
-        attempts = [observations]
+        proven, doubtful, whole = _png_scan(data, end, key, checkpoint)
+        attempts = [proven + doubtful, proven] if doubtful else [proven]
     else:
-        runs, closing = _jpeg_runs(data, end, key, checkpoint)
-        attempts, whole = [_jpeg_observations(runs, closing, end, trim) for trim in JPEG_TRIMS], False
-    ordered = sorted(set(attempts[0]))
-    changes = [(a, b, second) for (a, first), (b, second) in zip(ordered, ordered[1:]) if first != second]
-    log(f"Picture ({name}): {len(ordered):,} proven states, {len(changes):,} scramble boundaries located.")
+        attempts, proven = _jpeg_evidence(data, end, key, checkpoint)
+        whole = False
+    changes = _changes(attempts[0])
+    log(f"Picture ({name}): {len(set(attempts[0])):,} proven states, {len(changes):,} scramble boundaries located.")
+    # A period shorter than the file: the states change back and forth.
     for observations in attempts:
         params = _solve(observations, key, target, checkpoint)
         if params is not None:
             return params, "parameter_hash"
+    # No plain byte anywhere.
     if whole and not changes:
         return reference.CryptorParams(end, end, key), "structure"
     if whole and len(changes) == 1 and changes[0][1] == changes[0][0] + 1 and not changes[0][2]:
         return reference.CryptorParams(end, changes[0][1], key), "structure"
-    if len(changes) == 1 and not changes[0][2]:
-        log("Picture: one boundary only, so the period is longer than the file; trying longer periods.")
-        budget, searched = [SINGLE_HASHES_PER_WORKER * _workers()], set()
-        report = progress or (lambda fraction: None)
+    if name == "jpeg" and all(encrypted for _, encrypted in proven):
+        found = _jpeg_whole(data, end, key, target, log, checkpoint, report)
+        if found is not None:
+            return found
+    # One change from scrambled to plain: the period is longer than the file.
+    budget, searched, told = [_allowance(SINGLE_HASHES_PER_WORKER)], set(), False
+    for observations in attempts:
+        changes = _changes(observations)
+        if len(changes) != 1 or changes[0][2]:
+            continue
+        if not told:
+            log("Picture: one boundary only, so the period is longer than the file; trying longer periods.")
+            told = True
+        low_edge, high_edge = changes[0][:2]
         if name == "jpeg":
-            low_edge, high_edge = changes[0][:2]
             found = _jpeg_boundaries(data, end, key, low_edge, high_edge, checkpoint)
             if found:
                 log(f"Picture: decoding narrows the boundary to {len(found):,} offset(s) "
                     f"of {high_edge - low_edge:,}.")
-                params = _solve_single(attempts[0], key, target, checkpoint, budget, found, report, searched)
+                params = _solve_single(observations, key, target, checkpoint, budget, found, report, searched)
                 if params is not None:
                     return params, "parameter_hash"
-        for observations in attempts:
-            params = _solve_single(observations, key, target, checkpoint, budget, None, report, searched)
-            if params is not None:
-                return params, "parameter_hash"
-    if name == "jpeg" and len(changes) < 2:
-        raise ImageError("Ảnh JPEG này nằm gọn trong một chu kỳ mã hóa nên không có điểm nào để đối chiếu "
-                         "với mã băm trong file; chưa thể phục hồi một cách chắc chắn. "
-                         "Điều này chưa có nghĩa là ảnh bị hỏng.")
-    raise ImageError("Chưa xác định được thông số mã hóa của ảnh này. Điều này chưa có nghĩa là ảnh bị hỏng.")
+        params = _solve_single(observations, key, target, checkpoint, budget, None, report, searched)
+        if params is not None:
+            return params, "parameter_hash"
+    # Last resort: every period shorter than the file that the proven states allow.
+    if any(not encrypted for _, encrypted in proven):
+        params, _ = _exhaust(proven, end, key, target, checkpoint, report)
+        if params is not None:
+            return params, "parameter_hash"
+    raise ImageError("Đã thử hết các cách dò trong giới hạn cho phép nhưng chưa xác định được thông số mã hóa "
+                     "của ảnh này. Điều này chưa có nghĩa là ảnh bị hỏng.")
 
 
 def _inspect_png(data, size, strict):
@@ -876,7 +1437,12 @@ def _inspect_png(data, size, strict):
 
 
 def _inspect_jpeg(data, size, strict):
-    """Walk the header segments up to the first scan; ``strict`` adds nothing for JPEG."""
+    """Walk the header segments up to the first scan.
+
+    ``strict`` also follows every scan to the closing EOI, rejects data after
+    it and, for a baseline picture, decodes the entropy-coded data to the
+    last block.
+    """
     if bytes(data[:3]) != JPEG_SIGNATURE:
         raise ImageError("Không phải ảnh JPEG.")
     position, info = 2, None
@@ -894,12 +1460,21 @@ def _inspect_jpeg(data, size, strict):
             raise ImageError("Ảnh JPEG bị cắt cụt.")
         if marker in _SOF_MARKERS and info is None and length >= 7:
             info = {"format": "jpeg", "height": int.from_bytes(data[position + 5:position + 7], "big"),
-                    "width": int.from_bytes(data[position + 7:position + 9], "big")}
+                    "width": int.from_bytes(data[position + 7:position + 9], "big"),
+                    "baseline": marker == 0xC0 and data[position + 4] == 8}
         if marker == 0xDA:
             break
         position += 2 + length
     if info is None or not info["width"] or not info["height"]:
         raise ImageError("Ảnh JPEG không có dữ liệu hình.")
+    baseline = info.pop("baseline")
+    if strict:
+        plain = bytes(data[:size])
+        if _jpeg_structure(plain, size)[2] != size:
+            raise ImageError("Có dữ liệu lạ sau phần kết thúc của ảnh JPEG.")
+        layout = _jpeg_layout(plain) if baseline else None
+        if layout is not None and _jpeg_walk(plain, layout, (layout[0], 0, 0, 0, 0), size)[0] != "end":
+            raise ImageError("Dữ liệu hình của ảnh JPEG không giải mã được trọn vẹn.")
     return info
 
 
@@ -907,11 +1482,13 @@ def inspect(data, size, name, strict=False):
     """Validate a plain picture and return its format and dimensions.
 
     PNG: every chunk CRC up to IEND; ``strict`` also rejects data after IEND.
-    JPEG: the header segments up to the first scan (it has no checksum).
+    JPEG: the header segments up to the first scan (it has no checksum);
+    ``strict`` adds every scan up to the EOI and a decode of baseline data.
     """
     try:
         info = (_inspect_png if name == "png" else _inspect_jpeg)(data, size, strict)
     except IndexError as error:
         raise ImageError("Ảnh bị cắt cụt.") from error
-    info["validation"] = "full_structure" if name == "png" else "container_and_image_metadata"
+    info["validation"] = ("full_structure" if name == "png" else
+                          "structure_and_entropy_data" if strict else "container_and_image_metadata")
     return info

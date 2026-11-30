@@ -3,11 +3,13 @@
 
 import os
 ROOT = os.path.dirname(SPECPATH)
+# The fast hashing library is optional: without it the program hashes in Python, only slower.
+NATIVE = os.path.join(ROOT, 'native', 'bdve_hash.dll')
 
 a = Analysis(
     [os.path.join(ROOT, 'src', 'video_fix.py')],
     pathex=[],
-    binaries=[],
+    binaries=[(NATIVE, '.')] if os.path.isfile(NATIVE) else [],
     datas=[(os.path.join(ROOT, 'THIRD_PARTY_LICENSES.txt'), '.')],
     hiddenimports=[],
     hookspath=[],

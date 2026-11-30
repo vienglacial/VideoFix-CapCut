@@ -138,15 +138,23 @@ class PictureRecoveryTests(Workspace):
         self.assertEqual((result['status'], result['media']), ('skipped_healthy', 'image'))
         self.assertEqual(self.files(), ['in.png'])
 
-    def test_small_jpeg_inside_one_period_is_refused_not_guessed(self):
+    def test_small_jpeg_without_any_clue_is_proven_by_the_hash_or_refused(self):
+        # No 0xFF in the data and no Huffman tables: nothing narrows where the scramble ends, so every
+        # offset has to be hashed against every step. Refused when that does not fit in the allowance
+        # (since 1.2.4 it can fit: the fast hashing library makes the search a matter of seconds).
         body = b'\xff\xd8\xff\xe0\x00\x10JFIF\x00\x01\x01\x00\x00\x01\x00\x01\x00\x00' \
                b'\xff\xc0\x00\x0b\x08\x00\x10\x00\x10\x01\x01\x11\x00\xff\xda\x00\x08\x01\x01\x00\x00\x3f\x00' \
                + bytes(random.Random(3).getrandbits(8) & 0xFE for _ in range(4000)) + b'\xff\xd9'
         source = self.root / 'small.jpg'
         source.write_bytes(wrap(body, len(body) + 900, len(body) // 2, 0x44))
-        result = bdve_engine.repair_file(source, self.root / 'out' / 'small.jpg_FIXED.jpg')
+        with unittest.mock.patch.object(bdve_image, 'SINGLE_HASHES_PER_WORKER', 1000):
+            result = bdve_engine.repair_file(source, self.root / 'out' / 'small.jpg_FIXED.jpg')
         self.assertEqual(result['status'], 'unsupported')
         self.assertEqual(self.files(), ['small.jpg'])
+        if bdve_image._native() is not None:
+            result = bdve_engine.repair_file(source, self.root / 'out' / 'small.jpg_FIXED.jpg')
+            self.assertEqual((result['status'], result['proof']), ('repaired', 'parameter_hash'))
+            self.assertEqual(Path(result['destination']).read_bytes(), body)
 
 
 class LongPeriodSearchTests(unittest.TestCase):
